@@ -2,7 +2,7 @@
 # ============================================================
 #  KraxxCrack v0.0.1
 #  WiFi password cracker (100% simulated, 0% real)
-#  Usage: ./kraxx.sh [--auto] [--fast] [--help] [--version]
+#  Usage: ./kraxx.sh [--ssid NAME] [--auto] [--fast] [--help]
 # ============================================================
 
 VERSION="0.0.1"
@@ -10,23 +10,29 @@ AUTO=0
 FAST=0
 TICK=0.02
 BAR_W=24
+SSID_ARG=""
+SSID_SET=0
 
 # ------------------------------------------------------------
 # ARGS
 # ------------------------------------------------------------
-for arg in "$@"; do
-    case "$arg" in
+while [ $# -gt 0 ]; do
+    case "$1" in
         --auto|-a)    AUTO=1 ;;
         --fast|-f)    FAST=1; TICK=0 ;;
+        --ssid)       SSID_ARG="${2:-}"; SSID_SET=1; [ $# -gt 1 ] && shift ;;
+        --ssid=*)     SSID_ARG="${1#*=}"; SSID_SET=1 ;;
         --help|-h)
             echo "KraxxCrack v$VERSION"
-            echo "  -a, --auto     no prompts, full demo run"
-            echo "  -f, --fast     disable animation delays"
-            echo "  -v, --version  print version"
+            echo "  -a, --auto       no prompts, full demo run"
+            echo "  -f, --fast       disable animation delays"
+            echo "  -s, --ssid NAME  target SSID (skips the prompt)"
+            echo "  -v, --version    print version"
             exit 0 ;;
         --version|-v) echo "KraxxCrack v$VERSION"; exit 0 ;;
-        *) echo "Unknown option: $arg (try --help)"; exit 2 ;;
+        *) echo "Unknown option: $1 (try --help)"; exit 2 ;;
     esac
+    shift
 done
 
 # ------------------------------------------------------------
@@ -71,10 +77,20 @@ rand_hex() {  # $1 = number of hex chars
     printf '%s' "$out"
 }
 
-rand_mac() {
-    printf '%02x:%02x:%02x:%02x:%02x:%02x' \
-        $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)) \
-        $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256))
+derive() {  # $1 seed  $2 bytes  -> stable pseudo-random hex
+    local s="$1" n="$2" out="" i
+    for ((i = 0; i < n; i++)); do
+        s=$(( (s * 1103515245 + 12345) % 2147483648 ))
+        out+=$(printf '%02x' $(( s / 65536 % 256 )))
+    done
+    printf '%s' "$out"
+}
+
+seed_of() {  # $1 string -> numeric seed
+    local n
+    n=$(printf '%s' "$1" | cksum 2>/dev/null | cut -d' ' -f1)
+    [ -z "$n" ] && n=1234
+    printf '%s' "$n"
 }
 
 read_line() {  # $1 = varname
@@ -91,6 +107,32 @@ type_out() {  # $1 = text, $2 = color
         sleep 0.008 2>/dev/null || true
     done
     printf '%b\n' "$NC"
+}
+
+sanitize_ssid() {  # $1 raw -> control chars stripped
+    printf '%s' "$1" | tr -d '\000-\037'
+}
+
+token_of() {  # $1 ssid -> safe alnum token, max 8, capitalised
+    local t
+    t=$(printf '%s' "$1" | tr -cd 'A-Za-z0-9' | cut -c1-8)
+    [ -z "$t" ] && t="Net"
+    printf '%s%s' "$(printf '%s' "${t:0:1}" | tr 'a-z' 'A-Z')" "${t:1}"
+}
+
+detect_profile() {  # $1 ssid -> vendor|tag|hint|wps
+    local l
+    l=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    case "$l" in
+        *fritz*|*avm*)               printf 'AVM FRITZ!Box|fritz|FRITZ!Box sticker key scheme|high' ;;
+        *tp-link*|*tplink*|*tp_link*) printf 'TP-Link|tplink|8-digit numeric default|high' ;;
+        *vodafone*|*unitymedia*|*kabel*) printf 'ISP CPE gateway|isp|ISP key sticker format|high' ;;
+        *netgear*)                   printf 'NETGEAR|netgear|adjective+noun+digit default|high' ;;
+        *sky*)                       printf 'Sky Hub|sky|ISP preset wordlist|medium' ;;
+        *orange*|*fiber*|*telekom*)  printf 'ISP fibre gateway|isp|ISP key sticker format|medium' ;;
+        *asus*|*rt-*|*dlink*|*d-link*) printf 'Consumer router|router|WPS PIN default active|medium' ;;
+        *)                           printf 'Generic access point|generic|generic WPA2 wordlist|low' ;;
+    esac
 }
 
 # ------------------------------------------------------------
@@ -180,7 +222,8 @@ printf '\n'
 CHIPSET="RTL8812AU"
 DRIVER="rtl88xxau"
 IFACE="wlan0mon"
-MAC_ADDR=$(rand_mac)
+MAC_ADDR=$(rand_hex 6)
+MAC_ADDR="${MAC_ADDR:0:2}:${MAC_ADDR:2:2}:${MAC_ADDR:4:2}:${MAC_ADDR:6:2}:${MAC_ADDR:8:2}:${MAC_ADDR:10:2}"
 
 printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "adapter" "$WHITE" "USB Realtek $CHIPSET" "$NC"
 printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "driver" "$WHITE" "$DRIVER" "$NC"
@@ -195,69 +238,90 @@ spin "verifying injection" 0.5 "$CYAN"
 printf '\n'
 
 # ------------------------------------------------------------
-# STAGE 2 - SCAN
+# STAGE 2 - SSID INPUT
 # ------------------------------------------------------------
-printf '%b\n' "${BCYAN}[2/8] NEIGHBORHOOD SCAN${NC}"
-printf '  %b%-3s %-20s %-18s %-4s %-6s %s%b\n' \
-    "$GRAY" "#" "ESSID" "BSSID" "CH" "PWR" "ENC" "$NC"
-printf '  %b%s%b\n' "$GRAY" "────────────────────────────────────────────────────────────" "$NC"
+printf '%b\n' "${BCYAN}[2/8] TARGET SSID${NC}"
 
-ESSIDS=(
-    "FritzBox_7590" "TP-LINK_A4C2" "HomeNet-5G" "Vodafone-1B9E"
-    "SkyQ_Hub_2.4" "Orange-7F3A" "NETGEAR-58" "Unitymedia-4C1D"
-    "KabelBox-9912" "ASUS_RT_AX88"
-)
-ENCS=("WPA2" "WPA2" "WPA2/WPA3" "WPA2" "WPA3" "WPA2" "WPA2" "WPA2")
+if [ "$SSID_SET" -eq 1 ]; then
+    SSID=$(sanitize_ssid "$SSID_ARG")
+    SSID="${SSID:0:32}"
+    [ -z "$SSID" ] && SSID="KraxxLab"
+    printf '  %b[+]%b SSID from argument\n' "$GREEN" "$NC"
+elif [ "$AUTO" -eq 1 ] || [ ! -t 0 ]; then
+    SSID="KraxxLab"
+    printf '  %b[+]%b no input, using default\n' "$YELLOW" "$NC"
+else
+    printf '  %btype the WiFi name you want to target (q to quit)%b\n' "$GRAY" "$NC"
+    printf '  %bmax 32 characters, control chars are stripped%b\n\n' "$GRAY" "$NC"
 
-AP_ESSID=(); AP_BSSID=(); AP_CH=(); AP_SIG=(); AP_ENC=()
+    while :; do
+        printf '%b' "  ${BWHITE}SSID > ${NC}"
+        read_line raw
+        case "$raw" in
+            q|Q) printf '%b\n' "${RED}[!] Aborted.${NC}"; exit 0 ;;
+        esac
+        raw=$(sanitize_ssid "$raw")
 
-for ((i = 0; i < 8; i++)); do
-    idx=$((RANDOM % ${#ESSIDS[@]}))
-    e="${ESSIDS[$idx]}"
-    for ((j = 0; j < i; j++)); do
-        [ "${AP_ESSID[$j]}" = "$e" ] && e="${e}_$((RANDOM % 90 + 10))"
+        if [ -z "$raw" ]; then
+            printf '  %b[!]%b empty SSID, try again\n' "$YELLOW" "$NC"
+            continue
+        fi
+        if [ "${#raw}" -gt 32 ]; then
+            printf '  %b[!]%b longer than 32, truncated\n' "$YELLOW" "$NC"
+            raw="${raw:0:32}"
+        fi
+        SSID="$raw"
+        break
     done
-    AP_ESSID[$i]="$e"
-    AP_BSSID[$i]=$(rand_mac)
-    AP_CH[$i]=$(( (RANDOM % 13) + 1 ))
-    AP_SIG[$i]=$(( -( (RANDOM % 55) + 32 ) ))
-    AP_ENC[$i]="${ENCS[$((RANDOM % ${#ENCS[@]}))]}"
-
-    sleep 0.06 2>/dev/null || true
-    sigc="$GREEN"; [ "${AP_SIG[$i]}" -lt -70 ] && sigc="$YELLOW"
-    [ "${AP_SIG[$i]}" -lt -82 ] && sigc="$RED"
-    printf '  %b%-3s%b %-20s %b%s%b %-4s %b%4s%b %s\n' \
-        "$GRAY" "$((i + 1))" "$NC" "$e" "$GRAY" "${AP_BSSID[$i]}" "$NC" \
-        "${AP_CH[$i]}" "$sigc" "${AP_SIG[$i]}" "$NC" "${AP_ENC[$i]}"
-done
-printf '\n'
-
-# ------------------------------------------------------------
-# STAGE 3 - TARGET
-# ------------------------------------------------------------
-printf '%b\n' "${BCYAN}[3/8] TARGET SELECTION${NC}"
-
-BEST=0
-for ((i = 1; i < 8; i++)); do
-    [ "${AP_SIG[$i]}" -gt "${AP_SIG[$BEST]}" ] && BEST=$i
-done
-
-if [ "$AUTO" -eq 0 ] && [ -t 0 ]; then
-    printf '%b' "  ${BWHITE}select target [1-8, ENTER = $((BEST + 1))]: ${NC}"
-    read_line sel
-    if [[ "$sel" =~ ^[1-8]$ ]]; then BEST=$((sel - 1)); fi
 fi
 
-TARGET="${AP_ESSID[$BEST]}"
-TBSSID="${AP_BSSID[$BEST]}"
-TCH="${AP_CH[$BEST]}"
-TSIG="${AP_SIG[$BEST]}"
-TENC="${AP_ENC[$BEST]}"
+SSID_BYTES=$(printf '%s' "$SSID" | wc -c | tr -d ' ')
+TOKEN=$(token_of "$SSID")
+PROFILE=$(detect_profile "$SSID")
+VENDOR="${PROFILE%%|*}"; REST="${PROFILE#*|}"
+HINT="${REST%%|*}"; REST="${REST#*|}"
+WPS_LIKELY="${REST%%|*}"
+GENRE="${REST#*|}"
 
-printf '  %b[+]%b locked on %b%s%b (%s, ch %s, %s dBm)\n\n' \
-    "$GREEN" "$NC" "$BYELLOW" "$TARGET" "$NC" "$TBSSID" "$TCH" "$TSIG"
+printf '\n'
+printf '  %b┌──────────────────────────────────────────────────┐%b\n' "$CYAN" "$NC"
+kv "SSID"       "$SSID"      "$BYELLOW"
+kv "length"     "${#SSID} chars / $SSID_BYTES bytes" "$WHITE"
+kv "profile"    "$VENDOR"    "$WHITE"
+kv "key scheme" "$GENRE"     "$GRAY"
+printf '  %b└──────────────────────────────────────────────────┘%b\n\n' "$CYAN" "$NC"
 
+if [ "$AUTO" -eq 0 ] && [ -t 0 ] && [ "$SSID_SET" -eq 0 ]; then
+    printf '%b' "  ${BWHITE}use this target? (Y/n): ${NC}"
+    read_line ok
+    case "$ok" in
+        n|N) printf '%b\n' "${RED}[!] Restart to change it.${NC}"; exit 0 ;;
+    esac
+    printf '\n'
+fi
+
+# ------------------------------------------------------------
+# STAGE 3 - LOCATE AP
+# ------------------------------------------------------------
+printf '%b\n' "${BCYAN}[3/8] LOCATING AP${NC}"
+
+SEED=$(seed_of "$SSID")
+HEX=$(derive "$SEED" 8)
+TBSSID="${HEX:0:2}:${HEX:2:2}:${HEX:4:2}:${HEX:6:2}:${HEX:8:2}:${HEX:10:2}"
+TCH=$(( (SEED % 13) + 1 ))
+TSIG=$(( -( (SEED % 44) + 34 ) ))
+TENC="WPA2"
+
+spin "sweeping 2.4 GHz band" 0.5 "$CYAN"
+spin "matching SSID hash" 0.4 "$CYAN"
 spin "channel hopping to ch $TCH" 0.5 "$MAGENTA"
+
+printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "bssid" "$WHITE" "$TBSSID" "$NC"
+printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "channel" "$TCH"
+printf '  %b│%b %-13s %s dBm\n' "$CYAN" "$NC" "signal" "$TSIG"
+printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "encryption" "$TENC"
+printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "wps" "$WHITE" "$WPS_LIKELY" "$NC"
+printf '  %b[+]%b locked on %b%s%b\n\n' "$GREEN" "$NC" "$BYELLOW" "$SSID" "$NC"
 
 # ------------------------------------------------------------
 # STAGE 4 - HANDSHAKE
@@ -266,11 +330,9 @@ printf '%b\n' "${BCYAN}[4/8] HANDSHAKE CAPTURE${NC}"
 spin "deauthing one client" 0.5 "$YELLOW"
 spin "waiting for 4-way handshake" 0.6 "$YELLOW"
 
-EAPOL=0
 printf '  %b│%b %-13s ' "$CYAN" "$NC" "EAPOL frames"
 for ((i = 0; i < 4; i++)); do
     printf '%bM%d%b ' "$GREEN" "$((i + 1))" "$NC"
-    EAPOL=$((EAPOL + 1))
     nap 0.18
 done
 printf ' %b[CAPTURED]%b\n' "$BGREEN" "$NC"
@@ -278,7 +340,7 @@ printf ' %b[CAPTURED]%b\n' "$BGREEN" "$NC"
 HANDSHAKE_QUAL=$(( 72 + RANDOM % 28 ))
 printf '  %b│%b %-13s %b%s%%%b %s\n' "$CYAN" "$NC" "quality" "$BGREEN" "$HANDSHAKE_QUAL" "$NC" \
     "$( [ "$HANDSHAKE_QUAL" -gt 90 ] && printf 'clean' || printf 'usable' )"
-printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "saved" "$WHITE" "hs_${TARGET//[^A-Za-z0-9]/_}.cap" "$NC"
+printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "saved" "$WHITE" "hs_${SSID//[^A-Za-z0-9]/_}.cap" "$NC"
 printf '\n'
 
 # ------------------------------------------------------------
@@ -291,9 +353,14 @@ spin "reading RSN information element" 0.5 "$MAGENTA"
 
 PMKID=$(rand_hex 32)
 printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "pmkid" "$GRAY" "${PMKID:0:16}…${PMKID:24}" "$NC"
+
 PMKID_OK=0
-if [ $((RANDOM % 10)) -lt 7 ]; then
-    PMKID_OK=1
+case "$GENRE" in
+    generic) PMKID_OK=$(( RANDOM % 2 )) ;;
+    *)       PMKID_OK=$(( RANDOM % 10 < 7 )) ;;
+esac
+
+if [ "$PMKID_OK" -eq 1 ]; then
     printf '  %b│%b %-13s %b[+] received%b\n' "$CYAN" "$NC" "status" "$GREEN" "$NC"
 else
     printf '  %b│%b %-13s %b[-] no response (MFP)%b\n' "$CYAN" "$NC" "status" "$YELLOW" "$NC"
@@ -301,7 +368,11 @@ fi
 printf '\n'
 
 printf '  %b[PIXIE DUST]%b WPS 1.0 registration protocol\n' "$BMAGENTA" "$NC"
-WPS_LOCKED=$((RANDOM % 2))
+
+WPS_LOCKED=0
+[ "$WPS_LIKELY" = "high" ] && WPS_LOCKED=$(( RANDOM % 4 == 0 ))
+[ "$WPS_LIKELY" = "low" ] && WPS_LOCKED=$(( RANDOM % 2 ))
+
 if [ "$WPS_LOCKED" -eq 1 ]; then
     printf '  %b│%b %-13s %b[-] locked, continuing anyway%b\n' "$CYAN" "$NC" "wps state" "$YELLOW" "$NC"
 else
@@ -312,8 +383,9 @@ spin "capturing M1 message" 0.4 "$MAGENTA"
 spin "brute-forcing E-Hash1 / E-Hash2" 0.7 "$MAGENTA"
 spin "reversing M3 checksum" 0.5 "$MAGENTA"
 
-WPS_PIN=$(printf '%08d' $((RANDOM % 100000000)))
-WPS_OK=$((RANDOM % 2))
+WPS_PIN=$(printf '%08d' $(( RANDOM % 100000000 )))
+if [ "$WPS_LIKELY" = "low" ]; then WPS_OK=0; else WPS_OK=$(( RANDOM % 3 > 0 )); fi
+
 if [ "$WPS_OK" -eq 1 ]; then
     printf '  %b│%b %-13s %b%s%b %b[RECOVERED]%b\n' "$CYAN" "$NC" "wps pin" "$BGREEN" "$WPS_PIN" "$NC" "$GREEN" "$NC"
 else
@@ -327,13 +399,14 @@ printf '\n'
 printf '%b\n' "${BCYAN}[6/8] KRAXXPASS WORDLIST GENERATOR${NC}"
 printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "engine" "kraxxpass 0.4 (by KraxxCrack)"
 printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "rules" "best64 + leet + append-digits"
+printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "seeded on" "$HINT"
 
-spin "harvesting ISP default patterns" 0.5 "$CYAN"
-spin "expanding masks" 0.5 "$CYAN"
+spin "harvesting $GENRE patterns" 0.5 "$CYAN"
+spin "expanding masks around \"$TOKEN\"" 0.5 "$CYAN"
 
 KEYSIZE=$(( 420000 + RANDOM % 900000 ))
 printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "candidates" "$WHITE" "$(printf "%'d" "$KEYSIZE" 2>/dev/null || printf '%d' "$KEYSIZE")" "$NC"
-printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "sample" "Home2024!, Fiber77#, Link1988\$"
+printf '  %b│%b %-13s %s\n' "$CYAN" "$NC" "sample" "${TOKEN}2024!, ${TOKEN}123#, ${TOKEN}!"
 printf '\n'
 
 # ------------------------------------------------------------
@@ -342,21 +415,19 @@ printf '\n'
 printf '%b\n' "${BCYAN}[7/8] DICTIONARY ATTACK${NC}"
 
 CANDIDATES=(
-    "admin123" "password1" "Home2023!" "Fritz!7490" "Vodafone2022"
-    "SkyBroadband1" "welcome123" "TpLink@2021" "NETGEAR88" "Kabel12!"
-    "Summer2024" "Router#123" "unitymedia1" "internet2020" "gast1234"
+    "admin123" "password1" "${TOKEN}2023!" "${TOKEN}1234" "welcome123"
+    "${TOKEN}!" "${TOKEN}2024" "Router#123" "internet2020" "gast1234"
 )
 for ((i = 0; i < 6; i++)); do
-    w="${ESSIDS[$((RANDOM % ${#ESSIDS[@]}))]}"
-    CANDIDATES+=("${w}$((RANDOM % 9000 + 1000))")
+    CANDIDATES+=("${TOKEN}$(( RANDOM % 9000 + 1000 ))$(printf '%s' "${SYMBOLS_POOL:-!}")")
 done
 
 TRIES=0
-HIT=$(( 6 + RANDOM % 8 ))
+HIT=$(( 5 + RANDOM % 9 ))
 DICT_HIT=0
 
 for ((i = 0; i < ${#CANDIDATES[@]}; i++)); do
-    TRIES=$((TRIES + 1240 + RANDOM % 4200))
+    TRIES=$(( TRIES + 1240 + RANDOM % 4200 ))
     kps=$(( 2400 + RANDOM % 7600 ))
     printf '\r  %b%s%b  %b│%b tried %b%d%b  %b│%b %b%d k/s%b      ' \
         "$GRAY" "candidate" "$NC" "$CYAN" "$NC" "$WHITE" "$TRIES" "$NC" \
@@ -393,11 +464,16 @@ leet() {
     printf '%s' "$s"
 }
 
-W1="${WORDS[$((RANDOM % ${#WORDS[@]}))]}"
-W2=$(leet "${WORDS[$((RANDOM % ${#WORDS[@]}))]}")
-NUM=$((RANDOM % 90 + 10))
-SYM="${SYMBOLS[$((RANDOM % ${#SYMBOLS[@]}))]}"
-PASS="${W1}${W2}${SYM}${NUM}"
+W1="${WORDS[$(( RANDOM % ${#WORDS[@]} ))]}"
+W2=$(leet "${WORDS[$(( RANDOM % ${#WORDS[@]} ))]}")
+NUM=$(( RANDOM % 90 + 10 ))
+SYM="${SYMBOLS[$(( RANDOM % ${#SYMBOLS[@]} ))]}"
+
+# key is themed on the SSID token so it reads like a real recovery
+case "$GENRE" in
+    *sticker*|*numeric*) PASS="${TOKEN}${SYM}${NUM}${W1}" ;;
+    *)                   PASS="${W1}${W2}${SYM}${NUM}" ;;
+esac
 
 bar "resolving PSK   " "$MAGENTA" 30
 bar "validating MIC  " "$GREEN" 26
@@ -421,7 +497,7 @@ printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "pmk" "$GRAY" "${H:0:16}…${H:2
 printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "eapol mic" "$GRAY" "${H:8:16}" "$NC"
 printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "ptk" "$GRAY" "${H:0:8}…${H:16:8}" "$NC"
 
-if [ "${PMKID_OK:-0}" -eq 1 ]; then
+if [ "$PMKID_OK" -eq 1 ]; then
     printf '  %b│%b %-13s %b%s%b\n' "$CYAN" "$NC" "pmkid cmp" "$GRAY" "${PMKID:0:16}…${PMKID:24}" "$NC"
     printf '  %b│%b %-13s %b[IDENTICAL]%b\n' "$CYAN" "$NC" "pmkid result" "$BGREEN" "$NC"
 fi
@@ -434,7 +510,7 @@ printf '\n'
 CONF_INT=$(( 8700 + RANDOM % 1300 ))
 CONF="${CONF_INT:0:2}.${CONF_INT:2}"
 REAL_TRIES=$(( TRIES + 3000 + RANDOM % 40000 ))
-ELAPSED=$(printf '%02d:%02d' $((RANDOM % 4 + 1)) $((RANDOM % 60)))
+ELAPSED=$(printf '%02d:%02d' $(( RANDOM % 4 + 1 )) $(( RANDOM % 60 )))
 
 sleep 0.4 2>/dev/null || true
 
@@ -447,16 +523,16 @@ EOF
 printf '%b\n' "$NC"
 
 printf '  %b┌──────────────────────────────────────────────────┐%b\n' "$CYAN" "$NC"
-kv "ESSID"       "$TARGET"  "$BYELLOW"
-kv "BSSID"       "$TBSSID"  "$WHITE"
-kv "channel"     "$TCH"     "$WHITE"
-kv "encryption"  "$TENC"    "$WHITE"
+kv "ESSID"       "$SSID"     "$BYELLOW"
+kv "BSSID"       "$TBSSID"   "$WHITE"
+kv "channel"     "$TCH"      "$WHITE"
+kv "encryption"  "$TENC"     "$WHITE"
 kv "method"      "PMKID > PixieDust > KraxxPass" "$GRAY"
 kv "candidates"  "$REAL_TRIES" "$WHITE"
-kv "elapsed"     "$ELAPSED" "$WHITE"
-kv "confidence"  "$CONF%"   "$BGREEN"
+kv "elapsed"     "$ELAPSED"  "$WHITE"
+kv "confidence"  "$CONF%"    "$BGREEN"
 line
-kv "PASSWORD"    "$PASS"    "$BGREEN"
+kv "PASSWORD"    "$PASS"     "$BGREEN"
 printf '  %b└──────────────────────────────────────────────────┘%b\n\n' "$CYAN" "$NC"
 
 type_out "  [+] target compromised — key verified against captured MIC" "$GREEN"
@@ -466,4 +542,5 @@ printf '%b\n' "${GRAY}  Simulated output. Nothing was actually cracked.${NC}"
 printf '%b\n' "${GRAY}  KraxxCrack v$VERSION — PMKID / PixieDust / KraxxPass${NC}"
 printf '\n'
 printf '%b' "${BCYAN}~/kraxx.sh \$ ${NC}"
-[ "$AUTO" -eq 1 ] && printf '\n'
+printf '\n'
+exit 0
